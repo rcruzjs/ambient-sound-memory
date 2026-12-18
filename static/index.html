@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ambient Sound Memory</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }
+    .card { background: #1e293b; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+    h1 { font-size: 1.3rem; margin: 0 0 12px; }
+    label { display: block; font-size: 0.85rem; color: #94a3b8; margin-top: 10px; }
+    input, select, textarea {
+      width: 100%; box-sizing: border-box; padding: 10px; margin-top: 4px;
+      border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #f8fafc;
+    }
+    button {
+      width: 100%; padding: 14px; margin-top: 14px; border: none; border-radius: 10px;
+      font-size: 1rem; font-weight: 600; cursor: pointer;
+    }
+    .btn-start { background: #22c55e; color: #052e16; }
+    .btn-stop { background: #ef4444; color: #fff; display: none; }
+    .status { font-size: 0.9rem; color: #38bdf8; margin-bottom: 8px; }
+    .badge {
+      display: inline-block; background: #334155; padding: 6px 10px;
+      border-radius: 8px; margin: 4px 4px 0 0; font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Ambient Sound Memory</h1>
+    <label>Nome da sessão</label>
+    <input id="session_name" value="Captura Externa" />
+
+    <label>Local exato</label>
+    <input id="location_name" placeholder="Ex: Varanda frente" value="Varanda frente" />
+
+    <label>Bairro</label>
+    <input id="neighborhood" placeholder="Ex: Icaraí" />
+
+    <label>Tipo de ambiente</label>
+    <select id="environment_type">
+      <option value="residencial">Residencial</option>
+      <option value="via_movimentada">Via movimentada</option>
+      <option value="parque">Parque / Área verde</option>
+      <option value="comercial">Comercial</option>
+      <option value="orla">Orla / Praia</option>
+    </select>
+
+    <label>Posição do microfone</label>
+    <select id="mic_position">
+      <option value="janela_aberta">Janela aberta</option>
+      <option value="externo_coberto">Externo coberto (varanda)</option>
+      <option value="ar_livre">Ar livre</option>
+      <option value="janela_fechada">Janela fechada</option>
+    </select>
+
+    <label>Clima</label>
+    <select id="weather">
+      <option value="limpo">Limpo</option>
+      <option value="nublado">Nublado</option>
+      <option value="chuva">Chuva</option>
+      <option value="vento_forte">Vento forte</option>
+    </select>
+
+    <label>Duração planejada em minutos (vazio = manual)</label>
+    <input id="planned_duration_min" type="number" min="1" placeholder="Ex: 30" />
+
+    <label>Observações</label>
+    <textarea id="notes" rows="2" placeholder="Ex: obra próxima, domingo de manhã"></textarea>
+
+    <button id="btnStart" class="btn-start">Iniciar Sessão de Captura</button>
+    <button id="btnStop" class="btn-stop">Encerrar Sessão</button>
+  </div>
+
+  <div class="card">
+    <div id="status" class="status">Pronto para iniciar.</div>
+    <div id="dbMeter">Nível sonoro: -- dBFS</div>
+    <div id="detections" style="margin-top: 10px;"></div>
+  </div>
+
+  <script>
+    const TARGET_SR = 16000;
+    let ws = null, audioCtx = null, stream = null, processor = null;
+    let sessionId = null, wakeLock = null, stopTimer = null;
+
+    function downsampleBuffer(buffer, inputSr, outputSr) {
+      if (outputSr === inputSr) return buffer;
+      const ratio = inputSr / outputSr;
+      const newLen = Math.round(buffer.length / ratio);
+      const result = new Float32Array(newLen);
+      let offsetResult = 0, offsetBuffer = 0;
+      while (offsetResult < result.length) {
+        const nextOffset = Math.round((offsetResult + 1) * ratio);
+        let accum = 0, count = 0;
+        for (let i = offsetBuffer; i < nextOffset && i < buffer.length; i++) {
+          accum += buffer[i]; count++;
+        }
+        result[offsetResult] = count ? accum / count : 0;
+        offsetResult++;
+        offsetBuffer = nextOffset;
+      }
+      return result;
+    }
+
+    async function startCapture() {
+      const durationVal = document.getElementById("planned_duration_min").value;
+      const payload = {
+        session_name: document.getElementById("session_name").value || "Captura",
+        location_name: document.getElementById("location_name").value || "Indefinido",
+        neighborhood: document.getElementById("neighborhood").value || null,
+        environment_type: document.getElementById("environment_type").value,
+        mic_position: document.getElementById("mic_position").value,
+        weather: document.getElementById("weather").value,
+        notes: document.getElementById("notes").value || null,
+        planned_duration_min: durationVal ? parseInt(durationVal, 10) : null,
+        mic_device: navigator.userAgent.slice(0, 80)
+      };
+
+      const res = await fetch("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      sessionId = data.session_id;
+
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false
+        }
+      });
+
+      if ("wakeLock" in navigator) {
+        try { wakeLock = await navigator.wakeLock.request("screen"); } catch {}
+      }
+
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      ws = new WebSocket(`${proto}://${location.host}/ws/capture/${sessionId}`);
+
+      ws.onmessage = (event) => {
+        const msg = JSON.parse(event.data);
+        document.getElementById("dbMeter").textContent = `Nível sonoro: ${msg.rms_db} dBFS`;
+        const box = document.getElementById("detections");
+        box.innerHTML = msg.detections.length
+          ? msg.detections.map(d =>
+              `<span class="badge">${d.macro_category}: ${d.raw_category} (${Math.round(d.score * 100)}%)</span>`
+            ).join("")
+          : `<span style="color:#64748b">Aguardando sons acima do threshold...</span>`;
+      };
+
+      ws.onopen = () => {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const source = audioCtx.createMediaStreamSource(stream);
+        processor = audioCtx.createScriptProcessor(4096, 1, 1);
+        processor.onaudioprocess = (e) => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            const input = e.inputBuffer.getChannelData(0);
+            const downsampled = downsampleBuffer(input, audioCtx.sampleRate, TARGET_SR);
+            ws.send(downsampled.buffer);
+          }
+        };
+        source.connect(processor);
+        processor.connect(audioCtx.destination);
+
+        document.getElementById("status").textContent = `Sessão #${sessionId} ativa — capturando...`;
+        document.getElementById("btnStart").style.display = "none";
+        document.getElementById("btnStop").style.display = "block";
+
+        if (payload.planned_duration_min) {
+          stopTimer = setTimeout(stopCapture, payload.planned_duration_min * 60 * 1000);
+        }
+      };
+    }
+
+    async function stopCapture() {
+      if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
+      if (processor) { processor.disconnect(); processor = null; }
+      if (audioCtx) { await audioCtx.close(); audioCtx = null; }
+      if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+      if (ws) { ws.close(); ws = null; }
+      if (wakeLock) { await wakeLock.release(); wakeLock = null; }
+
+      if (sessionId) {
+        await fetch(`/api/sessions/${sessionId}/finish`, { method: "POST" });
+        document.getElementById("status").textContent = `Sessão #${sessionId} encerrada e salva.`;
+        sessionId = null;
+      }
+      document.getElementById("btnStart").style.display = "block";
+      document.getElementById("btnStop").style.display = "none";
+    }
+
+    document.getElementById("btnStart").onclick = () => startCapture().catch(err => {
+      alert("Erro ao iniciar captura: " + err.message);
+    });
+    document.getElementById("btnStop").onclick = stopCapture;
+  </script>
+</body>
+</html>
